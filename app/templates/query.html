@@ -45,6 +45,17 @@
   {% else %}
   <p>该范围全部已检，无未检区间。</p>
   {% endif %}
+  {% if result.deducted %}
+  <p class="muted">
+    已按母卷坐标扣除已确认补检 {{ result.deducted|length }} 段：
+    {% for d in result.deducted %}
+      成品卷 <code>[{{ d.start }}, {{ d.end }})</code>←<code>{{ d.parent }}[{{ d.pstart }}, {{ d.pend }})</code>{% if not loop.last %}；{% endif %}
+    {% endfor %}
+  </p>
+  {% endif %}
+  <p>
+    <a class="btn" href="{{ url_for('reinspect_new', roll_id=result.order.roll_id, start=result.a, end=result.b) }}">对此范围开补检单</a>
+  </p>
 </div>
 {% endif %}
 {% endblock %}

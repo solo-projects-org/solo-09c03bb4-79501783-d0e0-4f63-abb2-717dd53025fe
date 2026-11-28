@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block title %}新建补检单{% endblock %}
+{% block content %}
+<h1>新建补检单</h1>
+
+<div class="card">
+  {% if rolls %}
+  <form method="post">
+    <p>
+      成品卷：
+      <select name="roll_id" required>
+        <option value="">— 请选择 —</option>
+        {% for o in rolls %}
+        <option value="{{ o.roll_id }}" {% if rid == o.roll_id %}selected{% endif %}>
+          {{ o.roll_id }}（总长 {{ o.total_length_mm }} mm）
+        </option>
+        {% endfor %}
+      </select>
+      起点 (mm)：<input name="start" type="number" min="0" step="1" value="{{ a }}" required style="width:110px">
+      终点 (mm)：<input name="end" type="number" min="0" step="1" value="{{ b }}" required style="width:110px">
+      <button type="submit" class="primary">开单</button>
+    </p>
+    <p class="muted">
+      区间从零计、含起点不含终点。开单按当前接卷单记下该范围对应的母卷位置
+      （跨裁段、间接引用、倒卷都会展开）；补测完成后到详情页点「确认」生效。
+    </p>
+  </form>
+  {% else %}
+  <p class="muted">尚无成品卷，请先到「新建接卷单」建单。</p>
+  {% endif %}
+</div>
+{% endblock %}

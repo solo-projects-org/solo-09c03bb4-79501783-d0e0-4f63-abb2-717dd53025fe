@@ -82,6 +82,57 @@ def query(conn, rid, a, b):
         raise
 
 
+def src_rows(conn, rid):
+    return [tuple(r) for r in conn.execute(
+        "SELECT start_mm, end_mm, parent_roll_id, parent_start_mm, parent_end_mm, orientation "
+        "FROM source_map WHERE roll_id = ? ORDER BY start_mm", (rid,)).fetchall()]
+
+
+def reinspect_create_ok(conn, rid, a, b):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        oid = svc.create_reinspect_order(conn, rid, a, b)
+        conn.execute("COMMIT")
+        return oid
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reinspect_create_err(conn, rid, a, b):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        svc.create_reinspect_order(conn, rid, a, b)
+    except svc.ReinspectRejected as ex:
+        conn.execute("ROLLBACK")
+        return ex.errors
+    conn.execute("ROLLBACK")
+    raise AssertionError(f"补检开单应退回却成功了：{rid} [{a},{b})")
+
+
+def reinspect_confirm(conn, oid):
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        r = svc.confirm_reinspect(conn, oid)
+        conn.execute("COMMIT")
+        return r
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
+def reinspect_items(conn, oid):
+    return [tuple(r) for r in conn.execute(
+        "SELECT fstart_mm, fend_mm, parent_roll_id, parent_start_mm, parent_end_mm, orientation "
+        "FROM reinspect_items WHERE order_id = ? ORDER BY seq", (oid,)).fetchall()]
+
+
+def reinspect_cov_count(conn, oid):
+    return conn.execute(
+        "SELECT COUNT(*) c FROM reinspect_coverage WHERE order_id = ?", (oid,)
+    ).fetchone()["c"]
+
+
 def cov_rows(conn, rid):
     return [tuple(r) for r in conn.execute(
         "SELECT start_mm, end_mm, parent_roll_id, parent_start_mm, parent_end_mm, orientation "
@@ -287,4 +338,193 @@ ok("load_sample 幂等：重复载入不覆盖已有接卷单")
 
 conn.close()
 conn3.close()
+
+# ================================================================ 补检单
+rc = fresh_conn()
+import_ok(rc, prows, irows)
+commit_ok(rc, "F001", [seg("parent", "P1001", 4000, 9000),
+                       seg("parent", "P1002", 0, 4000, rev=1)])
+commit_ok(rc, "F002", [seg("roll", "F001", 1000, 5000),
+                       seg("parent", "P1003", 2000, 6000)])
+commit_ok(rc, "R1", [seg("parent", "P1002", 0, 2000, rev=1)])
+commit_ok(rc, "R2", [seg("roll", "R1", 0, 2000, rev=1)])
+commit_ok(rc, "F003", [seg("parent", "P1001", 0, 2000),
+                       seg("parent", "P1001", 2000, 4000)])
+
+assert src_rows(rc, "F001") == [(0, 5000, "P1001", 4000, 9000, 0),
+                                (5000, 9000, "P1002", 0, 4000, 1)]
+assert src_rows(rc, "F002") == [(0, 4000, "P1001", 5000, 9000, 0),
+                                (4000, 8000, "P1003", 2000, 6000, 0)]
+ok("来源快照：建单时预计算，间接引用展开到母卷（含倒卷方向位）")
+
+o1 = reinspect_create_ok(rc, "F002", 1500, 6500)
+assert reinspect_items(rc, o1) == [(1500, 4000, "P1001", 6500, 9000, 0),
+                                   (4000, 6500, "P1003", 2000, 4500, 0)]
+ok("补检开单：跨裁段、经 F001 间接引用，母卷位置按当时接卷单记下")
+
+o2 = reinspect_create_ok(rc, "F001", 4500, 5500)
+assert reinspect_items(rc, o2) == [(4500, 5000, "P1001", 8500, 9000, 0),
+                                   (5000, 5500, "P1002", 3500, 4000, 1)]
+ok("补检开单：跨裁段含倒卷段，反向区间与方向位正确")
+
+o3 = reinspect_create_ok(rc, "R2", 0, 2000)
+assert reinspect_items(rc, o3) == [(0, 2000, "P1002", 0, 2000, 0)]
+ok("补检开单：双重倒卷方向位异或复合，还原为同向")
+
+o4 = reinspect_create_ok(rc, "F003", 500, 3500)
+assert reinspect_items(rc, o4) == [(500, 3500, "P1001", 500, 3500, 0)]
+ok("补检开单：同母卷相邻分段规范化合并为一段")
+
+commit_ok(rc, "F005", [seg("parent", "P1002", 2000, 4000, rev=1),
+                       seg("parent", "P1002", 0, 2000, rev=1)])
+o12 = reinspect_create_ok(rc, "F005", 500, 3500)
+assert reinspect_items(rc, o12) == [(500, 3500, "P1002", 500, 3500, 1)]
+ok("补检开单：相邻倒卷段按反向连续性规范化合并")
+
+r1 = reinspect_confirm(rc, o1)
+assert r1["status"] == "confirmed" and not r1["repeated"]
+assert reinspect_cov_count(rc, o1) == 2
+res = query(rc, "F002", 0, 8000)
+assert ivtuples(res) == [(0, 1500, "P1001", 5000, 6500),
+                         (6500, 8000, "P1003", 4500, 6000)]
+assert [(d["start"], d["end"], d["parent"], d["pstart"], d["pend"])
+        for d in res["deducted"]] == [(1500, 2000, "P1001", 6500, 7000),
+                                      (5000, 6500, "P1003", 3000, 4500)]
+res = query(rc, "F001", 0, 9000)
+assert ivtuples(res) == [(1000, 2500, "P1001", 5000, 6500),
+                         (8000, 9000, "P1002", 0, 1000)]
+ok("确认成功：各卷未检查询沿用接卷快照，按母卷坐标扣除补检覆盖")
+
+o5 = reinspect_create_ok(rc, "F001", 8500, 9000)
+assert reinspect_items(rc, o5) == [(8500, 9000, "P1002", 0, 500, 1)]
+reinspect_confirm(rc, o5)
+res = query(rc, "F001", 8000, 9000)
+assert ivtuples(res) == [(8000, 8500, "P1002", 500, 1000)]
+ok("倒卷段补检：母卷坐标扣除后按反向映射回成品卷坐标")
+
+r1b = reinspect_confirm(rc, o1)
+assert r1b["status"] == "confirmed" and r1b["repeated"]
+assert r1b["messages"] == r1["messages"]
+assert reinspect_cov_count(rc, o1) == 2
+ok("重复确认返回原结果：不重复写入补检覆盖")
+
+import_ok(rc, [], [("P1001", 0, 5000), ("P1001", 7000, 12000)])
+res = query(rc, "F002", 0, 8000)
+assert ivtuples(res) == [(0, 1500, "P1001", 5000, 6500),
+                         (6500, 8000, "P1003", 4500, 6000)]
+ok("重导相同已检 CSV 后补检仍生效（扣除结果不变）")
+
+import_ok(rc, [], [("P1003", 0, 6000)])
+res = query(rc, "F002", 0, 8000)
+assert ivtuples(res) == [(0, 1500, "P1001", 5000, 6500)]
+ok("重导已检 CSV（P1003 全检）后：新 CSV 生效且补检扣除仍生效")
+
+commit_ok(rc, "F003", [seg("parent", "P1001", 0, 4000)])  # 两段并一段，对应关系不变
+r4 = reinspect_confirm(rc, o4)
+assert r4["status"] == "confirmed"
+ok("只改分段（两段并一段）、实际对应关系没变：仍可确认")
+
+o6 = reinspect_create_ok(rc, "F001", 1000, 3000)
+commit_ok(rc, "F001", [seg("parent", "P1001", 4000, 9000),
+                       seg("parent", "P1002", 4000, 8000, rev=1)])  # 只动倒卷段
+r6 = reinspect_confirm(rc, o6)
+assert r6["status"] == "confirmed"
+ok("只改别处裁段（补检范围外）、对应关系没变：仍可确认")
+
+o7 = reinspect_create_ok(rc, "F001", 1000, 3000)
+commit_ok(rc, "F001", [seg("parent", "P1001", 3000, 8000),
+                       seg("parent", "P1002", 4000, 8000, rev=1)])  # 范围内坐标平移
+n_insp = rc.execute("SELECT COUNT(*) c FROM inspected_intervals").fetchone()["c"]
+res_before = ivtuples(query(rc, "F001", 0, 9000))
+r7 = reinspect_confirm(rc, o7)
+assert r7["status"] == "rejected" and any("不一致" in m for m in r7["messages"])
+assert reinspect_cov_count(rc, o7) == 0
+assert rc.execute("SELECT COUNT(*) c FROM inspected_intervals").fetchone()["c"] == n_insp
+assert cov_rows(rc, "F001") == [(2000, 4000, "P1001", 5000, 7000, 0)]
+assert ivtuples(query(rc, "F001", 0, 9000)) == res_before
+ok("母卷坐标有变：整单退回，已检数据照旧（无补检覆盖、已检区间与查询结果不变）")
+
+o8 = reinspect_create_ok(rc, "F001", 1000, 3000)
+commit_ok(rc, "F001", [seg("parent", "P1001", 3000, 8000, rev=1),
+                       seg("parent", "P1002", 4000, 8000, rev=1)])  # 方向翻转
+r8 = reinspect_confirm(rc, o8)
+assert r8["status"] == "rejected" and reinspect_cov_count(rc, o8) == 0
+ok("方向有变（顺接改倒卷）：整单退回")
+
+o10 = reinspect_create_ok(rc, "F003", 0, 4000)
+commit_ok(rc, "F003", [seg("parent", "P1001", 0, 2000)])  # 总长缩短，尾部无来源
+r10 = reinspect_confirm(rc, o10)
+assert r10["status"] == "rejected" and any("找不到来源" in m for m in r10["messages"])
+assert reinspect_cov_count(rc, o10) == 0
+ok("范围内有一段找不到来源：整单退回")
+
+r10b = reinspect_confirm(rc, o10)
+assert r10b["status"] == "rejected" and r10b["repeated"]
+assert r10b["messages"] == r10["messages"]
+ok("退回后重复确认：返回原退回结果，状态不再变化")
+
+errs = reinspect_create_err(rc, "NOPE", 0, 100)
+assert any("不存在" in e for e in errs)
+errs = reinspect_create_err(rc, "F001", 0, 99999)
+assert any("不合法" in e for e in errs)
+errs = reinspect_create_err(rc, "F001", 500, 500)
+assert errs
+ok("补检开单校验：卷不存在、范围越界、区间非法均退回且不落库")
+
+o11 = reinspect_create_ok(rc, "F002", 0, 2000)  # F001 已改到 v4，F002 快照不变
+assert reinspect_items(rc, o11) == [(0, 2000, "P1001", 5000, 7000, 0)]
+r11 = reinspect_confirm(rc, o11)
+assert r11["status"] == "confirmed"
+ok("上游卷改单不影响下游卷快照：下游补检按其提交时对应关系确认")
+
+rc.close()
+
+# ================================================================ 网页（HTTP）自测
+os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="foilweb-")
+from app.app import create_app  # noqa: E402
+
+web = create_app()
+web.testing = True
+c = web.test_client()
+
+r = c.post("/sample", follow_redirects=True)
+assert r.status_code == 200 and "样例补检单" in r.get_data(as_text=True)
+ok("网页：载入样例数据自动开立样例补检单")
+
+r = c.get("/reinspect")
+assert r.status_code == 200 and "F002" in r.get_data(as_text=True) \
+    and "[1500, 6500)" in r.get_data(as_text=True)
+ok("网页：补检单列表显示样例单")
+
+r = c.get("/reinspect/1")
+text = r.get_data(as_text=True)
+assert r.status_code == 200 and "P1001" in text and "[6500, 9000)" in text \
+    and "待确认" in text
+ok("网页：补检单详情显示开单记下的母卷位置")
+
+r = c.post("/reinspect/1/confirm", follow_redirects=True)
+assert r.status_code == 200 and "已确认" in r.get_data(as_text=True)
+ok("网页：确认补检单成功")
+
+r = c.get("/query?roll_id=F002&start=1500&end=6500")
+assert "全部已检" in r.get_data(as_text=True)
+ok("网页：确认后该范围未检查询全部扣除")
+
+r = c.get("/query?roll_id=F002&start=0&end=8000")
+text = r.get_data(as_text=True)
+assert "[0, 1500)" in text and "扣除已确认补检" in text
+ok("网页：整卷查询显示扣除后的未检区间与扣除提示")
+
+r = c.post("/reinspect/1/confirm", follow_redirects=True)
+assert "重复确认" in r.get_data(as_text=True)
+ok("网页：重复确认返回原结果提示")
+
+r = c.post("/reinspect/new", data={"roll_id": "F002", "start": "0", "end": "99999"})
+assert r.status_code == 400
+ok("网页：补检开单范围越界返回 400")
+
+r = c.get("/")
+assert "补检单" in r.get_data(as_text=True)
+ok("网页：总览显示补检单卡片")
+
 print(f"\n全部 {CHECKS} 项自测通过")

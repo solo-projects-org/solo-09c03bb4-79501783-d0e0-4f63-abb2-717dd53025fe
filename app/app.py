@@ -1,4 +1,4 @@
-"""Flask 路由：总览、CSV 导入、接卷单录入/整张更正、未检区间查询。"""
+"""Flask 路由：总览、CSV 导入、接卷单录入/整张更正、未检区间查询、补检单。"""
 import os
 
 from flask import (Flask, flash, g, redirect, render_template, request,
@@ -17,6 +17,18 @@ def create_app():
     )
     app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-me")
     dbmod.init_db(app.config["DB_PATH"])
+
+    # 老库升级：为已有接卷单补建来源快照（幂等，仅当缺失时执行）
+    _conn = dbmod.connect(app.config["DB_PATH"])
+    try:
+        _conn.execute("BEGIN IMMEDIATE")
+        services.backfill_source_maps(_conn)
+        _conn.execute("COMMIT")
+    except Exception:
+        _conn.execute("ROLLBACK")
+        raise
+    finally:
+        _conn.close()
 
     def get_db():
         if "db" not in g:
@@ -59,10 +71,14 @@ def create_app():
                 "SELECT o.*, (SELECT COUNT(*) FROM segments s WHERE s.roll_id = o.roll_id) AS seg_count "
                 "FROM splice_orders o ORDER BY o.roll_id"
             ).fetchall()
-            return parents, insp, orders
+            reinspects = conn.execute(
+                "SELECT * FROM reinspect_orders ORDER BY id DESC LIMIT 5"
+            ).fetchall()
+            return parents, insp, orders, reinspects
 
-        parents, insp, orders = read_txn(conn, work)
-        return render_template("index.html", parents=parents, insp=insp, orders=orders)
+        parents, insp, orders, reinspects = read_txn(conn, work)
+        return render_template("index.html", parents=parents, insp=insp,
+                               orders=orders, reinspects=reinspects)
 
     # ------------------------------------------------------------ CSV 导入
 
@@ -218,13 +234,17 @@ def create_app():
             cov = conn.execute(
                 "SELECT * FROM coverage WHERE roll_id = ? ORDER BY start_mm", (roll_id,)
             ).fetchall()
-            return order, segs, cov
+            reinspects = conn.execute(
+                "SELECT * FROM reinspect_orders WHERE roll_id = ? ORDER BY id DESC",
+                (roll_id,),
+            ).fetchall()
+            return order, segs, cov, reinspects
 
         data = read_txn(conn, work)
         if data is None:
             flash(f"成品卷 {roll_id} 不存在", "err")
             return redirect(url_for("index"))
-        order, segs, cov = data
+        order, segs, cov, reinspects = data
         off, seg_rows = 0, []
         for s in segs:
             length = s["end_mm"] - s["start_mm"]
@@ -233,7 +253,8 @@ def create_app():
                                  start_mm=s["start_mm"], end_mm=s["end_mm"],
                                  reversed=s["reversed"]))
             off += length
-        return render_template("roll_detail.html", order=order, segs=seg_rows, cov=cov)
+        return render_template("roll_detail.html", order=order, segs=seg_rows,
+                               cov=cov, reinspects=reinspects)
 
     # ------------------------------------------------------------ 未检查询
 
@@ -263,6 +284,93 @@ def create_app():
                 flash(str(ex), "err")
         return render_template("query.html", orders=orders, result=result,
                                rid=rid, a=a_raw, b=b_raw)
+
+    # ------------------------------------------------------------ 补检单
+
+    @app.route("/reinspect")
+    def reinspect_list():
+        conn = get_db()
+        orders = read_txn(conn, lambda: conn.execute(
+            "SELECT * FROM reinspect_orders ORDER BY id DESC"
+        ).fetchall())
+        return render_template("reinspect_list.html", orders=orders)
+
+    @app.route("/reinspect/new", methods=["GET", "POST"])
+    def reinspect_new():
+        conn = get_db()
+        rolls = read_txn(conn, lambda: conn.execute(
+            "SELECT roll_id, total_length_mm FROM splice_orders ORDER BY roll_id"
+        ).fetchall())
+        rid = request.values.get("roll_id", "").strip()
+        a_raw = request.values.get("start", "").strip()
+        b_raw = request.values.get("end", "").strip()
+        if request.method == "POST":
+            try:
+                a, b = int(a_raw), int(b_raw)
+            except ValueError:
+                flash("起点/终点必须是整数毫米", "err")
+                return render_template("reinspect_form.html", rolls=rolls,
+                                       rid=rid, a=a_raw, b=b_raw), 400
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                oid = services.create_reinspect_order(conn, rid, a, b)
+                conn.execute("COMMIT")
+                flash(
+                    f"补检单 #{oid} 已开立：已按当前接卷单记下 {rid} "
+                    f"[{a},{b}) 对应的母卷位置",
+                    "ok",
+                )
+                return redirect(url_for("reinspect_detail", oid=oid))
+            except services.ReinspectRejected as ex:
+                conn.execute("ROLLBACK")
+                for e in ex.errors:
+                    flash(e, "err")
+                return render_template("reinspect_form.html", rolls=rolls,
+                                       rid=rid, a=a_raw, b=b_raw), 400
+        return render_template("reinspect_form.html", rolls=rolls,
+                               rid=rid, a=a_raw, b=b_raw)
+
+    @app.route("/reinspect/<int:oid>")
+    def reinspect_detail(oid):
+        conn = get_db()
+
+        def work():
+            order = conn.execute(
+                "SELECT * FROM reinspect_orders WHERE id = ?", (oid,)
+            ).fetchone()
+            if order is None:
+                return None
+            items = conn.execute(
+                "SELECT * FROM reinspect_items WHERE order_id = ? ORDER BY seq",
+                (oid,),
+            ).fetchall()
+            return order, items
+
+        data = read_txn(conn, work)
+        if data is None:
+            flash(f"补检单 #{oid} 不存在", "err")
+            return redirect(url_for("reinspect_list"))
+        order, items = data
+        return render_template("reinspect_detail.html", order=order, items=items)
+
+    @app.route("/reinspect/<int:oid>/confirm", methods=["POST"])
+    def reinspect_confirm(oid):
+        conn = get_db()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            res = services.confirm_reinspect(conn, oid)
+            conn.execute("COMMIT")
+        except services.ReinspectRejected as ex:
+            conn.execute("ROLLBACK")
+            for e in ex.errors:
+                flash(e, "err")
+            return redirect(url_for("reinspect_list"))
+        cat = "ok" if res["status"] == "confirmed" else "err"
+        if res["repeated"]:
+            flash("该补检单此前已处理，以下为首次结果（重复确认不重复生效）", cat)
+        for m in res["messages"]:
+            flash(m, cat)
+        return redirect(url_for("reinspect_detail", oid=oid))
 
     return app
 

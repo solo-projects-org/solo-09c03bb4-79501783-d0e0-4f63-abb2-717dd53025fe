@@ -48,11 +48,35 @@
 </div>
 
 <div class="card">
+  <h2>补检单{% if reinspects %}（最近 {{ reinspects|length }} 条）{% endif %}</h2>
+  {% if reinspects %}
+  <table>
+    <tr><th>单号</th><th>成品卷</th><th>补检范围</th><th>状态</th><th>操作</th></tr>
+    {% for o in reinspects %}
+    <tr>
+      <td>#{{ o.id }}</td>
+      <td><code>{{ o.roll_id }}</code></td>
+      <td><code>[{{ o.start_mm }}, {{ o.end_mm }})</code></td>
+      <td>
+        {% if o.status == 'open' %}待确认
+        {% elif o.status == 'confirmed' %}已确认
+        {% else %}已退回{% endif %}
+      </td>
+      <td><a href="{{ url_for('reinspect_detail', oid=o.id) }}">详情</a></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}<p class="muted">尚无补检单。</p>{% endif %}
+  <p><a href="{{ url_for('reinspect_list') }}">全部补检单</a> · <a href="{{ url_for('reinspect_new') }}">新建补检单</a></p>
+</div>
+
+<div class="card">
   <h2>快速试用</h2>
-  <p>一键导入样例母卷/已检区间，并创建样例接卷单 <code>F001</code>（含倒卷段）与 <code>F002</code>（引用 F001）：</p>
+  <p>一键导入样例母卷/已检区间，创建样例接卷单 <code>F001</code>（含倒卷段）与 <code>F002</code>（引用 F001），
+     并开立一张待确认的样例补检单（<code>F002 [1500,6500)</code>，跨裁段、经 F001 间接引用）：</p>
   <form method="post" action="{{ url_for('load_sample') }}">
     <button type="submit" class="primary">载入样例数据</button>
   </form>
-  <p class="muted">已存在的样例卷不会被覆盖；如需重置，删除数据目录下的 app.db 后重启。</p>
+  <p class="muted">已存在的样例卷与补检单不会被覆盖；如需重置，删除数据目录下的 app.db 后重启。</p>
 </div>
 {% endblock %}

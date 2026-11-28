@@ -31,6 +31,7 @@
   <a href="{{ url_for('import_csv') }}">导入 CSV</a>
   <a href="{{ url_for('new_order') }}">新建接卷单</a>
   <a href="{{ url_for('query') }}">未检查询</a>
+  <a href="{{ url_for('reinspect_list') }}">补检单</a>
 </nav>
 <main>
 {% with messages = get_flashed_messages(with_categories=true) %}

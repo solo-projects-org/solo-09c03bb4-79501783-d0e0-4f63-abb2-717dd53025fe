@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}补检单 #{{ order.id }}{% endblock %}
+{% block content %}
+<h1>补检单 #{{ order.id }}</h1>
+
+<div class="card">
+  <p>
+    成品卷 <code>{{ order.roll_id }}</code> ·
+    补检范围 <code>[{{ order.start_mm }}, {{ order.end_mm }})</code>（{{ order.end_mm - order.start_mm }} mm）·
+    状态：
+    {% if order.status == 'open' %}<b>待确认</b>
+    {% elif order.status == 'confirmed' %}<b>已确认</b>
+    {% else %}<b>已退回</b>{% endif %}
+  </p>
+  <p class="muted">
+    开单 {{ order.created_at }}（UTC）· 开单时接卷单版本 v{{ order.order_version }}
+    {% if order.closed_at %} · 处理 {{ order.closed_at }}（UTC）{% endif %}
+  </p>
+
+  <h2>开单时记下的母卷位置（{{ items|length }} 段）</h2>
+  <table>
+    <tr><th>成品卷区间</th><th>母卷号</th><th>母卷区间</th><th>方向</th></tr>
+    {% for it in items %}
+    <tr>
+      <td><code>[{{ it.fstart_mm }}, {{ it.fend_mm }})</code></td>
+      <td><code>{{ it.parent_roll_id }}</code></td>
+      <td><code>[{{ it.parent_start_mm }}, {{ it.parent_end_mm }})</code></td>
+      <td>{{ "反向（倒卷）" if it.orientation else "同向" }}</td>
+    </tr>
+    {% endfor %}
+  </table>
+
+  {% if order.status == 'open' %}
+  <form method="post" action="{{ url_for('reinspect_confirm', oid=order.id) }}">
+    <button type="submit" class="primary">补测完成，确认</button>
+  </form>
+  <p class="muted">
+    确认时按开单时记下的对应关系核对当前接卷单：范围内有一处找不到来源，
+    或母卷、坐标、方向有变，整单退回（已检数据照旧）；只改了分段或别处裁段、
+    实际对应关系没变时仍可确认。确认成功后，各卷未检查询沿用已有接卷快照，
+    按母卷坐标扣除上述补检覆盖的部分。
+  </p>
+  {% else %}
+  <h2>处理结果</h2>
+  <ul>
+    {% for line in order.result.split('\n') %}<li>{{ line }}</li>{% endfor %}
+  </ul>
+  <p class="muted">结果已定格：重复确认返回此原结果，不重复生效。</p>
+  {% endif %}
+  <p><a href="{{ url_for('reinspect_list') }}">返回补检单列表</a></p>
+</div>
+{% endblock %}
